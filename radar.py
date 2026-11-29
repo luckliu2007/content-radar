@@ -25,6 +25,13 @@ LINK_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 # 链接里出现这些 owner 视为占位符或本人仓库，不做检查
 SKIP_OWNERS = {"owner", "your_name", "your-name", "user", "username"}
 SCAN_GLOBS = ("**/*.md", "content/*.json")
+# 冒充商业软件“免费下载 / 破解版”的仓库常用来传播盗版或恶意软件，并靠刷星挤进搜索结果。
+# 典型形态：新建几天、名字是“软件名-win”、简介写“<厂商产品> ... on Windows 10/11”。直接过滤，不写进公开报告。
+LURE_NAME_RE = re.compile(r"(?:^|[-_.])(?:crack(?:ed)?|keygen|activator|full[-_]?version|serial[-_]?key|license[-_]?key)(?:$|[-_.])", re.I)
+LURE_PLATFORM_RE = re.compile(r"[-_](?:win|windows|pc|mac|macos)(?:[-_]?(?:10|11|x64))?$", re.I)
+LURE_DESC_RE = re.compile(r"\b(?:on|for) (?:windows|macos|mac)\b|windows 1[01]", re.I)
+# 创建不足这么多天的候选单独标出：星/天按至少 30 天折算，会低估“新建即高星”的增速
+YOUNG_DAYS = 14
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -96,6 +103,12 @@ def health_check(listed, stale_days, verified_transfers=None):
     return issues
 
 
+def looks_like_lure(name, description):
+    """名字含破解类字样，或“软件名-win”且简介写着在 Windows/macOS 上运行：疑似冒充商业软件的下载诱饵。"""
+    return bool(LURE_NAME_RE.search(name)
+                or (LURE_PLATFORM_RE.search(name) and LURE_DESC_RE.search(description or "")))
+
+
 def relevant(text, cfg):
     """按主题关键词判断候选是否相关：require_keywords 至少命中一个，exclude_keywords 一个都不能命中。"""
     text = text.lower()
@@ -107,9 +120,9 @@ def relevant(text, cfg):
 
 
 def discover(cfg, listed, ignore):
-    """返回 (候选列表, 因主题不相关被过滤的数量)。"""
+    """返回 (候选列表, 因主题不相关被过滤的数量, 疑似下载诱饵被过滤的数量)。"""
     since = (dt.date.today() - dt.timedelta(days=cfg.get("pushed_within_days", 30))).isoformat()
-    seen, cands, filtered = set(), [], 0
+    seen, cands, filtered, lures = set(), [], 0, 0
     for q in cfg["queries"]:
         query = f"{q} stars:>={cfg.get('min_stars', 500)} pushed:>={since} archived:false fork:false"
         res = api_get("/search/repositories", {"q": query, "sort": "stars", "order": "desc", "per_page": 30}) or {}
@@ -118,7 +131,11 @@ def discover(cfg, listed, ignore):
             if key in seen or key in listed or key in ignore or not it.get("description"):
                 continue
             seen.add(key)
-            age = max(days_since(it["created_at"]), 30)
+            if looks_like_lure(it["name"], it["description"]):
+                lures += 1
+                continue
+            real_age = days_since(it["created_at"])
+            age = max(real_age, 30)
             if age > cfg.get("max_age_days", 730):
                 continue
             if not relevant(it["description"] + " " + " ".join(it.get("topics") or []), cfg):
@@ -130,6 +147,7 @@ def discover(cfg, listed, ignore):
                 "url": it["html_url"],
                 "stars": it["stargazers_count"],
                 "created": it["created_at"][:10],
+                "young": real_age < YOUNG_DAYS,
                 "pushed": it["pushed_at"][:10],
                 "license": lic or "-",
                 "stars_per_day": round(it["stargazers_count"] / age, 1),
@@ -140,7 +158,7 @@ def discover(cfg, listed, ignore):
             })
         time.sleep(2)  # 搜索 API 限额 30 次/分钟
     cands.sort(key=lambda c: c["stars_per_day"], reverse=True)
-    return cands[: cfg.get("top_n", 8)], filtered
+    return cands[: cfg.get("top_n", 8)], filtered, lures
 
 
 def apply_renames(root, issues):
@@ -172,7 +190,7 @@ KIND_LABEL = {
 }
 
 
-def render(cfg, issues, cands, applied, filtered=0):
+def render(cfg, issues, cands, applied, filtered=0, lures=0):
     today = dt.date.today().isoformat()
     lines = [f"# 内容雷达 {today}", "", f"主题：{cfg.get('theme', '')}", ""]
     lines += ["## 一、已收录项目健康检查", ""]
@@ -188,6 +206,8 @@ def render(cfg, issues, cands, applied, filtered=0):
     lines += ["", "## 二、新发现候选（按每日星标增速排序）", ""]
     if filtered:
         lines += [f"已按主题关键词过滤掉 {filtered} 个不相关项目。", ""]
+    if lures:
+        lines += [f"另过滤 {lures} 个疑似冒充商业软件“免费下载 / 破解版”的仓库（常用于传播盗版或恶意软件），不列出链接。", ""]
     if not cands:
         lines.append("今日无新候选。")
     else:
@@ -195,7 +215,10 @@ def render(cfg, issues, cands, applied, filtered=0):
         for c in cands:
             desc = c["description"].replace("|", "/")
             flag = " ⚠️ 增长异常" if c.get("suspicious_growth") else ""
-            lines.append(f"| [{c['repo']}]({c['url']}) | {c['stars']} | {c['stars_per_day']}{flag} | {c['created']} | {c['pushed']} | {c['license']} | {desc} |")
+            new = " 🆕" if c.get("young") else ""
+            lines.append(f"| [{c['repo']}]({c['url']}) | {c['stars']} | {c['stars_per_day']}{flag} | {c['created']}{new} | {c['pushed']} | {c['license']} | {desc} |")
+        if any(c.get("young") for c in cands):
+            lines += ["", f"🆕 创建不足 {YOUNG_DAYS} 天：星/天按 30 天折算，实际增速更高；新建即高星的项目常见于刷星，审核时重点核实。"]
     lines += ["", "---", "候选仅表示数据层面值得关注，是否收录由后续审核流程决定。不想再看到的项目，加到 `.github/radar-ignore.txt`。"]
     return "\n".join(lines) + "\n"
 
@@ -218,14 +241,14 @@ def main():
 
     listed = listed_repos(root, cfg.get("self_owner", ""))
     issues = health_check(listed, cfg.get("stale_days", 540), cfg.get("verified_transfers"))
-    cands, filtered = discover(cfg, listed, ignore)
+    cands, filtered, lures = discover(cfg, listed, ignore)
     applied = apply_renames(root, issues) if args.apply_renames else []
 
-    Path(args.out + ".md").write_text(render(cfg, issues, cands, applied, filtered), encoding="utf-8")
+    Path(args.out + ".md").write_text(render(cfg, issues, cands, applied, filtered, lures), encoding="utf-8")
     Path(args.out + ".json").write_text(json.dumps(
         {"date": dt.date.today().isoformat(), "listed": len(listed), "issues": issues,
-         "candidates": cands, "filtered_irrelevant": filtered, "applied_renames": applied}, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"listed={len(listed)} issues={len(issues)} candidates={len(cands)} filtered={filtered} renamed_fixed={len(applied)}")
+         "candidates": cands, "filtered_irrelevant": filtered, "filtered_lures": lures, "applied_renames": applied}, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"listed={len(listed)} issues={len(issues)} candidates={len(cands)} filtered={filtered} lures={lures} renamed_fixed={len(applied)}")
 
 
 if __name__ == "__main__":
