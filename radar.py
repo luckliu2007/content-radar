@@ -27,11 +27,15 @@ SKIP_OWNERS = {"owner", "your_name", "your-name", "user", "username"}
 SCAN_GLOBS = ("**/*.md", "content/*.json")
 # 冒充商业软件“免费下载 / 破解版”的仓库常用来传播盗版或恶意软件，并靠刷星挤进搜索结果。
 # 典型形态：新建几天、名字是“软件名-win”、简介写“<厂商产品> ... on Windows 10/11”。直接过滤，不写进公开报告。
+# 2026-12 出现的变体名字不带平台后缀（如“厂商-产品”），但同样新建不足一个月、简介写在 Windows 上运行，
+# 而且几百星却 0 个 fork（刷星的典型痕迹）。正常项目到这个星数几乎都有人 fork。
 LURE_NAME_RE = re.compile(r"(?:^|[-_.])(?:crack(?:ed)?|keygen|activator|full[-_]?version|serial[-_]?key|license[-_]?key)(?:$|[-_.])", re.I)
 LURE_PLATFORM_RE = re.compile(r"[-_](?:win|windows|pc|mac|macos)(?:[-_]?(?:10|11|x64))?$", re.I)
 LURE_DESC_RE = re.compile(r"\b(?:on|for) (?:windows|macos|mac)\b|windows 1[01]", re.I)
 # 创建不足这么多天的候选单独标出：星/天按至少 30 天折算，会低估“新建即高星”的增速
 YOUNG_DAYS = 14
+# 新建不足这么多天、简介写在 Windows/macOS 上运行、却没有任何 fork 的高星仓库，按诱饵过滤
+LURE_NEW_DAYS = 30
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -103,10 +107,14 @@ def health_check(listed, stale_days, verified_transfers=None):
     return issues
 
 
-def looks_like_lure(name, description):
-    """名字含破解类字样，或“软件名-win”且简介写着在 Windows/macOS 上运行：疑似冒充商业软件的下载诱饵。"""
+def looks_like_lure(name, description, forks=None, age_days=None):
+    """疑似冒充商业软件的下载诱饵：
+    名字含破解类字样；或“软件名-win”且简介写着在 Windows/macOS 上运行；
+    或简介写着在 Windows/macOS 上运行、新建不足 LURE_NEW_DAYS 天、却一个 fork 都没有。"""
+    desc_hit = bool(LURE_DESC_RE.search(description or ""))
     return bool(LURE_NAME_RE.search(name)
-                or (LURE_PLATFORM_RE.search(name) and LURE_DESC_RE.search(description or "")))
+                or (LURE_PLATFORM_RE.search(name) and desc_hit)
+                or (desc_hit and forks == 0 and age_days is not None and age_days < LURE_NEW_DAYS))
 
 
 def relevant(text, cfg):
@@ -131,10 +139,10 @@ def discover(cfg, listed, ignore):
             if key in seen or key in listed or key in ignore or not it.get("description"):
                 continue
             seen.add(key)
-            if looks_like_lure(it["name"], it["description"]):
+            real_age = days_since(it["created_at"])
+            if looks_like_lure(it["name"], it["description"], it.get("forks_count"), real_age):
                 lures += 1
                 continue
-            real_age = days_since(it["created_at"])
             age = max(real_age, 30)
             if age > cfg.get("max_age_days", 730):
                 continue
